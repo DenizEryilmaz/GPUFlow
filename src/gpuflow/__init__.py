@@ -1,7 +1,10 @@
-"""ShortsFlow modular runtime: state machine, checkpoints, resources, DAG, scheduler & telemetry."""
-from .checkpoints import StageCheckpointStore
-from .graph import GraphValidationError, TaskGraph, TaskSpec
+"""GPUFlow: Resource-aware task DAG orchestration for heterogeneous local AI inference workloads."""
+from .checkpoints import StageCheckpointStore, file_sha256, manifest_digest, task_manifest_sha
+from .graph import ArtifactRef, GraphValidationError, TaskGraph, TaskResult, TaskSpec
 from .resources import (
+    AdmissionOutcome,
+    AdmissionPlan,
+    AutoSystemProbe,
     CpuOnlyProbe,
     MockResourceProbe,
     ModelResidency,
@@ -10,9 +13,12 @@ from .resources import (
     ResourceManager,
     ResourceSnapshot,
     ResourceSpec,
+    StatefulFakeProbe,
+    read_system_ram_mb,
 )
 from .scheduler import (
     EngineAdapter,
+    ExecutionContext,
     ExecutionReport,
     ExecutionRunner,
     MockEngineAdapter,
@@ -23,13 +29,22 @@ from .scheduler import (
     StageBatchingPolicy,
 )
 from .states import ALLOWED_TRANSITIONS, ErrorCategory, InvalidTransitionError, JobState, assert_transition
-from .telemetry import TelemetryRecorder, render_prometheus_metrics
+from .telemetry import EventSink, TaskTelemetryEvent, TelemetryRecorder
+
+__version__ = "0.2.0"
 
 __all__ = [
+    "__version__",
     "ALLOWED_TRANSITIONS",
+    "AdmissionOutcome",
+    "AdmissionPlan",
+    "ArtifactRef",
+    "AutoSystemProbe",
     "CpuOnlyProbe",
     "EngineAdapter",
     "ErrorCategory",
+    "EventSink",
+    "ExecutionContext",
     "ExecutionReport",
     "ExecutionRunner",
     "GraphValidationError",
@@ -49,9 +64,15 @@ __all__ = [
     "SequentialPolicy",
     "StageBatchingPolicy",
     "StageCheckpointStore",
+    "StatefulFakeProbe",
     "TaskGraph",
+    "TaskResult",
     "TaskSpec",
+    "TaskTelemetryEvent",
     "TelemetryRecorder",
     "assert_transition",
-    "render_prometheus_metrics",
+    "file_sha256",
+    "manifest_digest",
+    "read_system_ram_mb",
+    "task_manifest_sha",
 ]

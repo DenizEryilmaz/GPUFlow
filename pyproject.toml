@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Resource-aware task DAG orchestration for heterogeneous local AI inference workloads"
 readme = "README.md"
 license = { text = "Apache-2.0" }

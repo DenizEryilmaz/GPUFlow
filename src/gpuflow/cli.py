@@ -6,36 +6,42 @@ import platform
 import shutil
 
 from .graph import TaskGraph, TaskSpec
-from .resources import MockResourceProbe, NvidiaSmiProbe, ResourceManager, ResourceSpec
+from .resources import AutoSystemProbe, MockResourceProbe, ResourceManager, ResourceSpec
 from .scheduler import ExecutionRunner, MockEngineAdapter, ResourceAwarePolicy, SequentialPolicy
 
 
 def cmd_doctor() -> int:
-    probe = NvidiaSmiProbe()
-    total_v, free_v, total_r, free_r, source = probe.sample()
+    snap = AutoSystemProbe().sample()
     print(f"Python: {platform.python_version()} | OS: {platform.platform()}")
-    print(f"Probe: {source} | GPU VRAM: {free_v}/{total_v} MB | nvidia-smi: {bool(shutil.which('nvidia-smi'))}")
-    return 0
+    print(
+        f"Probe: {snap.source} | probe_ok={snap.probe_ok} | gpu_available={snap.gpu_available} "
+        f"| VRAM: {snap.free_vram_mb}/{snap.total_vram_mb} MB | RAM: {snap.free_ram_mb}/{snap.total_ram_mb} MB"
+    )
+    if snap.error:
+        print(f"Probe note: {snap.error}")
+    print(f"nvidia-smi: {bool(shutil.which('nvidia-smi'))}")
+    return 0 if snap.probe_ok else 1
 
 
 def cmd_demo() -> int:
+    print("GPUFlow Demo (simulated mock engines — no GPU inference)")
     tasks = []
     for i in range(1, 5):
-        tasks.append(TaskSpec(id=f"doc{i}_ocr", engine="ocr", model="vl-3b", resources=ResourceSpec(vram_mb=3000), timeline_index=i, estimated_load_sec=6.0))
-        tasks.append(TaskSpec(id=f"doc{i}_llm", engine="llm", model="qwen-8b", depends_on=(f"doc{i}_ocr",), resources=ResourceSpec(vram_mb=5400), timeline_index=i, estimated_load_sec=10.0))
+        tasks.append(TaskSpec(id=f"doc{i}_ocr", engine="ocr", model="vl-3b", resources=ResourceSpec(model_vram_mb=3000, workspace_vram_mb=512), timeline_index=i, estimated_load_sec=6.0))
+        tasks.append(TaskSpec(id=f"doc{i}_llm", engine="llm", model="qwen-8b", depends_on=(f"doc{i}_ocr",), resources=ResourceSpec(model_vram_mb=5400, workspace_vram_mb=512), timeline_index=i, estimated_load_sec=10.0))
     graph = TaskGraph(tasks)
     for policy in (SequentialPolicy(), ResourceAwarePolicy()):
         engines = {"ocr": MockEngineAdapter("ocr", load_sec=6.0), "llm": MockEngineAdapter("llm", load_sec=10.0)}
         rep = ExecutionRunner(engines, policy, ResourceManager(MockResourceProbe())).run(graph)
-        print(f"policy={policy.name:15s} status={rep.status} switches={rep.model_switches} tasks={len(rep.execution_order)}")
+        print(f"policy={policy.name:15s} status={rep.status} loads={rep.model_loads} switches={rep.model_switches} unloads={rep.model_unloads} tasks={len(rep.completed_tasks)}")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="gpuflow", description="GPUFlow local AI resource-aware task orchestrator")
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("doctor", help="Check local Python/GPU telemetry environment")
-    sub.add_parser("demo", help="Run deterministic zero-GPU scheduler policy comparison")
+    sub.add_parser("doctor", help="Inspect real host OS RAM / GPU telemetry probe")
+    sub.add_parser("demo", help="Run deterministic zero-GPU simulated policy comparison")
     args = parser.parse_args()
     if args.command == "doctor":
         return cmd_doctor()
