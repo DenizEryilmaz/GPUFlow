@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Test & Wheel Smoke (${{ matrix.os }} / py${{ matrix.python-version }})
+    name: Test & Clean Wheel Smoke (${{ matrix.os }} / py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,10 +31,29 @@ jobs:
       - name: Run pytest suite
         run: pytest -v
 
-      - name: Run CLI & second use-case smoke
+      - name: Run CLI & simulated example smoke
         run: |
+          gpuflow doctor
           gpuflow demo
           python examples/doc_vision_pipeline.py
 
       - name: Build wheel & sdist
         run: python -m build
+
+      - name: Verify clean external-venv wheel install (AUD-GF-016)
+        shell: python
+        run: |
+          import glob, os, subprocess, sys, tempfile, venv
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert wheels, "No wheel built in dist/"
+          wheel_path = os.path.abspath(wheels[-1])
+          with tempfile.TemporaryDirectory() as tmp:
+              venv_dir = os.path.join(tmp, "venv")
+              venv.create(venv_dir, with_pip=True)
+              bin_dir = "Scripts" if os.name == "nt" else "bin"
+              py = os.path.join(venv_dir, bin_dir, "python.exe" if os.name == "nt" else "python")
+              cli = os.path.join(venv_dir, bin_dir, "gpuflow.exe" if os.name == "nt" else "gpuflow")
+              subprocess.check_call([py, "-m", "pip", "install", "--no-deps", wheel_path], cwd=tmp)
+              subprocess.check_call([py, "-c", "import gpuflow; assert gpuflow.__version__ == '0.2.0'; print(gpuflow.__file__)"], cwd=tmp)
+              subprocess.check_call([cli, "doctor"], cwd=tmp)
+              subprocess.check_call([cli, "demo"], cwd=tmp)
