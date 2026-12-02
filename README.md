@@ -1,10 +1,11 @@
-# GPUFlow
+﻿# GPUFlow
 
 **Resource-aware task DAG orchestration for heterogeneous local AI inference workloads.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-f59e0b.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776ab.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Core_Deps-Zero-22c55e.svg)](#quick-start)
+[![CI](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml)
 
 GPUFlow is a lightweight, **zero-dependency** Python library extracted from [ShortsFlow](https://github.com/DenizEryilmaz/ShortsFlow) for scheduling multi-engine local AI pipelines (LLMs, vision/OCR, diffusion, video, embeddings, TTS) on constrained single-GPU hosts without unnecessary model reloading or VRAM thrashing.
 
