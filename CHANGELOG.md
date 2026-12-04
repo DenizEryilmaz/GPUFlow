@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — 2026-12-04
+
+- Checkpoints verify task IDs, canonical result digests and artifact digests. Applications can restrict artifacts to a job directory.
+- Task failures retain their type and retryability. Cleanup errors and degraded telemetry remain visible in the execution report.
+- Lazy adapters report residency only when they can measure it. Ephemeral adapters release their ownership when execution finishes.
+- Structured traces link run and task IDs. `gpuflow diagnostics` summarizes completed JSONL traces offline.
+
+ShortsFlow uses the 0.3.0 API for resume and typed resource errors. Upgrade the two together. Keep `0.2.0` paired with the earlier ShortsFlow version when rolling back.
+
 ## 0.2.0 — 2026-12-02
 - **Eviction-Aware Admission (`resources.py`):** `ResourceManager.plan_admission()` distinguishes GPUFlow-owned resident models (evictable) from external GPU VRAM usage (non-evictable), avoiding deadlock on constrained GPUs and rejecting GPU tasks when external VRAM cannot fit.
 - **No Double-Counting VRAM Leases:** Active task leases reserve only `workspace_vram_mb` once model weights (`model_vram_mb`) are already resident in VRAM, preventing false rejection on 8 GB GPUs.

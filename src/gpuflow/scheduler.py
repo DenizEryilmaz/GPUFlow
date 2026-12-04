@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import inspect
 import time
-from dataclasses import dataclass, field
+from uuid import uuid4
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol
 
 from .checkpoints import StageCheckpointStore, task_manifest_sha
@@ -16,6 +17,12 @@ from .resources import (
     ResourceSnapshot,
     ResourceSpec,
     StatefulFakeProbe,
+)
+from .states import (
+    ResourceUnavailableError,
+    TaskCancelledError,
+    TaskFailure,
+    TaskFailureKind,
 )
 from .telemetry import TelemetryRecorder
 
@@ -36,7 +43,7 @@ class EngineAdapter(Protocol):
     def estimate_resources(self, task: TaskSpec) -> ResourceSpec: ...
     def load(self, model: str) -> float: ...
     def execute(self, task: TaskSpec, context: ExecutionContext | None = None) -> TaskResult | dict[str, Any]: ...
-    def unload(self, model: str) -> float: ...
+    def unload(self, model: str) -> float | None: ...
     def cancel(self, task_id: str) -> None: ...
 
 
@@ -54,8 +61,10 @@ class MockEngineAdapter:
         stateful_probe: StatefulFakeProbe | None = None,
         fail_tasks: dict[str, Exception] | None = None,
         fail_load: dict[str, Exception] | None = None,
+        partial_alloc_fail_load: dict[str, tuple[int, Exception]] | None = None,
         fail_unload: dict[str, Exception] | None = None,
         healthy: bool = True,
+        lifecycle_mode: str = "eager",
         on_execute: Callable[[TaskSpec, ExecutionContext | None], TaskResult | dict[str, Any]] | None = None,
     ):
         self.name = name
@@ -66,8 +75,10 @@ class MockEngineAdapter:
         self.stateful_probe = stateful_probe
         self.fail_tasks = dict(fail_tasks or {})
         self.fail_load = dict(fail_load or {})
+        self.partial_alloc_fail_load = dict(partial_alloc_fail_load or {})
         self.fail_unload = dict(fail_unload or {})
         self._healthy = healthy
+        self.lifecycle_mode = lifecycle_mode
         self.on_execute = on_execute
         self.loaded_models: set[str] = set()
         self.load_count = 0
@@ -85,6 +96,12 @@ class MockEngineAdapter:
         return task.resources
 
     def load(self, model: str) -> float:
+        if model in self.partial_alloc_fail_load:
+            vram_mb, exc = self.partial_alloc_fail_load.pop(model)
+            self.loaded_models.add(model)
+            if self.stateful_probe is not None:
+                self.stateful_probe.allocate_model((self.name, model), vram_mb)
+            raise exc
         if model in self.fail_load:
             raise self.fail_load.pop(model)
         if model not in self.loaded_models:
@@ -130,6 +147,8 @@ class MockEngineAdapter:
 
 def _normalize_result(task: TaskSpec, raw: TaskResult | dict[str, Any]) -> TaskResult:
     if isinstance(raw, TaskResult):
+        if raw.task_id != task.id:
+            raise ValueError(f"Adapter yanlış task_id ile TaskResult döndü: beklenen '{task.id}', gelen '{raw.task_id}'.")
         return raw
     if not isinstance(raw, dict):
         return TaskResult(task_id=task.id, metadata={"value": raw}, producer_model=f"{task.engine}:{task.model}")
@@ -307,14 +326,30 @@ class ExecutionReport:
     results: dict[str, TaskResult] = field(default_factory=dict)
     completed_tasks: list[str] = field(default_factory=list)
     failed_tasks: dict[str, str] = field(default_factory=dict)
+    failure_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     cancelled_tasks: list[str] = field(default_factory=list)
     blocked_tasks: dict[str, str] = field(default_factory=dict)
+    cleanup_errors: list[str] = field(default_factory=list)
+    degraded_telemetry: bool = False
+    telemetry_errors: list[str] = field(default_factory=list)
     model_loads: int = 0
     model_switches: int = 0
     model_unloads: int = 0
     cache_hits: int = 0
     wall_sec: float = 0.0
     scheduler_overhead_sec: float = 0.0
+    run_id: str = ""
+    model_loads_complete: bool = True
+
+
+def _classify_exception(exc: Exception) -> tuple[TaskFailureKind, str, bool]:
+    if isinstance(exc, TaskCancelledError):
+        return TaskFailureKind.CANCELLED, exc.code, False
+    if isinstance(exc, TaskFailure):
+        return exc.kind, exc.code, exc.retryable
+    if isinstance(exc, TimeoutError):
+        return TaskFailureKind.TIMEOUT, "TIMEOUT", True
+    return TaskFailureKind.ADAPTER_ERROR, type(exc).__name__, False
 
 
 class ExecutionRunner:
@@ -352,32 +387,74 @@ class ExecutionRunner:
         cancel_check: Callable[[], bool] | None = None,
     ) -> ExecutionReport:
         t_start = time.monotonic()
+        run_id = uuid4().hex
         is_cancelled = cancel_check or (lambda: False)
         completed: set[str] = set()
         failed: dict[str, str] = {}
+        failure_details: dict[str, dict[str, Any]] = {}
         cancelled: set[str] = set()
         blocked: dict[str, str] = {}
         results: dict[str, TaskResult] = {}
         exec_order: list[str] = []
         ready_since: dict[str, float] = {}
         wait_attempts: dict[str, int] = {}
+        task_retries: dict[str, int] = {}
+        cleanup_errors: list[str] = []
+        telemetry_errors: list[str] = []
 
         had_gpu_model_loaded = False
         active_gpu_model: tuple[str, str] | None = None
         model_loads = 0
         model_switches = 0
+        model_loads_complete = True
         model_unloads = 0
         cache_hits = 0
         sched_overhead = 0.0
 
         all_tasks = graph.tasks()
+        tasks_by_id = {task.id: task for task in all_tasks}
+
+        def _safe_telemetry(**kwargs: Any) -> None:
+            """Isolate telemetry sink failures from task completion state (V3-GF-02)."""
+            task = tasks_by_id.get(kwargs.get("task_id"))
+            if task is not None:
+                kwargs.update(parent_ids=task.depends_on, device=task.resources.device, model_revision=task.model_revision)
+            try:
+                self.telemetry.record(run_id=run_id, elapsed_sec=round(time.monotonic() - t_start, 6), **kwargs)
+            except Exception as tel_exc:
+                telemetry_errors.append(f"{kwargs.get('task_id', '?')}: {tel_exc}")
+
+        def _record_failure(
+            task_id: str,
+            message: str,
+            *,
+            kind: TaskFailureKind,
+            code: str,
+            retryable: bool = False,
+        ) -> None:
+            failed[task_id] = message
+            failure_details[task_id] = {
+                "kind": kind.value,
+                "code": code,
+                "message": message,
+                "retryable": retryable,
+            }
+
+        def _effective_spec(adapter: EngineAdapter, task: TaskSpec) -> ResourceSpec:
+            try:
+                est = adapter.estimate_resources(task)
+                if isinstance(est, ResourceSpec):
+                    return est
+            except Exception:
+                pass
+            return task.resources
 
         def _mark_blocked_from(source_id: str, reason: str) -> None:
             for dep_id in graph.transitive_dependents(source_id):
                 if dep_id not in completed and dep_id not in failed and dep_id not in cancelled and dep_id not in blocked:
                     blocked[dep_id] = f"Üst görev '{source_id}' başarısız/iptal ({reason})."
                     dep_t = graph.get(dep_id)
-                    self.telemetry.record(
+                    _safe_telemetry(
                         job_id=self.job_id,
                         task_id=dep_id,
                         engine=dep_t.engine,
@@ -387,24 +464,25 @@ class ExecutionRunner:
                         error_code="UPSTREAM_BLOCKED",
                     )
 
-        def _unload_model(model_key: tuple[str, str], task_id: str) -> float:
+        def _unload_model(model_key: tuple[str, str]) -> float | None:
             nonlocal active_gpu_model, model_unloads
             eng_name, mod_name = model_key
             adapter = self.engines.get(eng_name)
-            if adapter is None:
-                self.resources.set_residency(model_key, ModelResidency.UNLOADED)
-                if active_gpu_model == model_key:
-                    active_gpu_model = None
-                return 0.0
             self.resources.set_residency(model_key, ModelResidency.UNLOADING)
             try:
-                sec = float(adapter.unload(mod_name))
-                self.resources.set_residency(model_key, ModelResidency.UNLOADED)
-                model_unloads += 1
+                if adapter is None:
+                    raise RuntimeError(f"Missing adapter during cleanup: {eng_name}")
+                duration = adapter.unload(mod_name)
+                if duration is None:
+                    self.resources.release_ownership(model_key)
+                else:
+                    self.resources.set_residency(model_key, ModelResidency.UNLOADED)
+                    model_unloads += 1
                 if active_gpu_model == model_key:
                     active_gpu_model = None
-                return sec
+                return float(duration) if duration is not None else None
             except Exception:
+                # Keep ownership handle so cleanup still retries/reports (V3-GF-04)
                 self.resources.set_residency(model_key, ModelResidency.FAILED)
                 raise
 
@@ -416,7 +494,7 @@ class ExecutionRunner:
                     for t in all_tasks:
                         if t.id not in terminated:
                             cancelled.add(t.id)
-                            self.telemetry.record(
+                            _safe_telemetry(
                                 job_id=self.job_id,
                                 task_id=t.id,
                                 engine=t.engine,
@@ -444,7 +522,7 @@ class ExecutionRunner:
                             exec_order.append(t.id)
                             cache_hits += 1
                             cache_progressed = True
-                            self.telemetry.record(
+                            _safe_telemetry(
                                 job_id=self.job_id,
                                 task_id=t.id,
                                 engine=t.engine,
@@ -466,24 +544,32 @@ class ExecutionRunner:
 
                 # Early permanent rejection (oversized, CPU-only GPU task, unsupported disk, missing/unhealthy adapter)
                 rejected_any = False
+                effective_specs: dict[str, ResourceSpec] = {}
                 for t in list(ready):
                     adapter = self.engines.get(t.engine)
                     if adapter is None:
-                        failed[t.id] = f"Motor adaptörü bulunamadı: {t.engine}"
+                        _record_failure(t.id, f"Motor adaptörü bulunamadı: {t.engine}", kind=TaskFailureKind.PERMANENT, code="MISSING_ADAPTER")
+                        _safe_telemetry(job_id=self.job_id, task_id=t.id, engine=t.engine, model=t.model,
+                                        policy=self.policy.name, status="failed", error_code="MISSING_ADAPTER")
                         _mark_blocked_from(t.id, "MISSING_ADAPTER")
                         ready.remove(t)
                         rejected_any = True
                         continue
-                    if not adapter.health():
-                        failed[t.id] = f"Motor adaptörü sağlıksız: {t.engine}"
+                    health_for_task = getattr(adapter, "health_for_task", None)
+                    if not (health_for_task(t) if health_for_task else adapter.health()):
+                        _record_failure(t.id, f"Motor adaptörü sağlıksız: {t.engine}", kind=TaskFailureKind.RETRYABLE_RESOURCE, code="ADAPTER_UNHEALTHY", retryable=True)
+                        _safe_telemetry(job_id=self.job_id, task_id=t.id, engine=t.engine, model=t.model,
+                                        policy=self.policy.name, status="failed", error_code="ADAPTER_UNHEALTHY")
                         _mark_blocked_from(t.id, "ADAPTER_UNHEALTHY")
                         ready.remove(t)
                         rejected_any = True
                         continue
-                    plan = self.resources.plan_admission(t.resources, t.model_key, snap)
+                    spec = _effective_spec(adapter, t)
+                    effective_specs[t.id] = spec
+                    plan = self.resources.plan_admission(spec, t.model_key, snap)
                     if plan.outcome in (AdmissionOutcome.PERMANENT_IMPOSSIBLE, AdmissionOutcome.UNSUPPORTED_DISK):
-                        failed[t.id] = plan.reason
-                        self.telemetry.record(
+                        _record_failure(t.id, plan.reason, kind=TaskFailureKind.PERMANENT, code=plan.outcome.value.upper())
+                        _safe_telemetry(
                             job_id=self.job_id,
                             task_id=t.id,
                             engine=t.engine,
@@ -491,7 +577,7 @@ class ExecutionRunner:
                             policy=self.policy.name,
                             status="failed",
                             error_code=plan.outcome.value.upper(),
-                            estimated_vram_mb=t.resources.effective_load_peak_vram_mb,
+                            estimated_vram_mb=spec.effective_load_peak_vram_mb,
                             probe_source=snap.source,
                         )
                         _mark_blocked_from(t.id, plan.outcome.value)
@@ -500,11 +586,32 @@ class ExecutionRunner:
                 if rejected_any and not ready:
                     continue
 
+                estimated_ready = [
+                    replace(t, resources=effective_specs[t.id]) if effective_specs[t.id] != t.resources else t
+                    for t in ready
+                ]
                 t_sched = time.monotonic()
-                decision = self.policy.select_next(ready, self.resources, snap, waits)
+                decision = self.policy.select_next(estimated_ready, self.resources, snap, waits)
                 sched_overhead += time.monotonic() - t_sched
 
                 if decision is None:
+                    if (
+                        active_gpu_model is not None
+                        and self.resources.residency(active_gpu_model) == ModelResidency.UNKNOWN
+                        and any(t.resources.effective_load_peak_vram_mb > 0 for t in estimated_ready)
+                    ):
+                        pending_model = active_gpu_model
+                        try:
+                            released = _unload_model(pending_model)
+                        except Exception as error:
+                            cleanup_errors.append(f"{pending_model[0]}:{pending_model[1]} -> {error}")
+                        else:
+                            if released is not None:
+                                _safe_telemetry(job_id=self.job_id, task_id="__cleanup__", engine=pending_model[0],
+                                                model=pending_model[1], policy=self.policy.name, status="completed",
+                                                event_kind="cleanup", decision_reason="unknown_residency_pressure",
+                                                unload_sec=released, model_unload=True)
+                            continue
                     # Temporary resource pressure or probe unavailability -> bounded wait instead of instant crash!
                     any_waiting = False
                     for t in ready:
@@ -512,9 +619,16 @@ class ExecutionRunner:
                         if wait_attempts[t.id] <= self.max_wait_attempts:
                             any_waiting = True
                         else:
-                            plan = self.resources.plan_admission(t.resources, t.model_key, snap)
-                            failed[t.id] = f"Kaynak bekleme sınırı aşıldı: {plan.reason}"
-                            self.telemetry.record(
+                            spec = effective_specs.get(t.id, t.resources)
+                            plan = self.resources.plan_admission(spec, t.model_key, snap)
+                            _record_failure(
+                                t.id,
+                                f"Kaynak bekleme sınırı aşıldı: {plan.reason}",
+                                kind=TaskFailureKind.RETRYABLE_RESOURCE,
+                                code=plan.outcome.value.upper(),
+                                retryable=True,
+                            )
+                            _safe_telemetry(
                                 job_id=self.job_id,
                                 task_id=t.id,
                                 engine=t.engine,
@@ -522,7 +636,7 @@ class ExecutionRunner:
                                 policy=self.policy.name,
                                 status="failed",
                                 error_code=plan.outcome.value.upper(),
-                                estimated_vram_mb=t.resources.effective_load_peak_vram_mb,
+                                estimated_vram_mb=spec.effective_load_peak_vram_mb,
                                 probe_source=snap.source,
                             )
                             _mark_blocked_from(t.id, plan.outcome.value)
@@ -532,68 +646,85 @@ class ExecutionRunner:
                         continue
                     continue
 
-                task = decision.task
+                task = graph.get(decision.task.id)
                 adapter = self.engines[task.engine]
+                spec = effective_specs[task.id]
+                lifecycle_mode = str(getattr(adapter, "lifecycle_mode", "eager") or "eager")
                 parent_res = {dep: results[dep] for dep in task.depends_on if dep in results}
                 manifest_sha = task_manifest_sha(task, parent_res)
 
                 unload_sec = 0.0
                 load_sec = 0.0
+                exec_sec = 0.0
+                checkpoint_sec = 0.0
                 did_load = False
                 did_switch = False
                 did_unload = False
                 leased = False
-                observed_vram: int | None = None
+                observed_used_vram: int | None = None
+                observed_peak_vram: int | None = None
 
                 # Workspace-only lease prevents double counting resident model weights (AUD-GF-002)!
                 workspace_lease_spec = ResourceSpec(
                     vram_mb=0,
                     model_vram_mb=0,
-                    workspace_vram_mb=task.resources.effective_workspace_vram_mb,
-                    ram_mb=task.resources.ram_mb,
-                    device=task.resources.device,
+                    workspace_vram_mb=spec.effective_workspace_vram_mb,
+                    ram_mb=spec.ram_mb,
+                    device=spec.device,
                 )
 
                 try:
                     # Exclusive GPU eviction & model load
-                    if task.resources.effective_load_peak_vram_mb > 0:
+                    if spec.effective_load_peak_vram_mb > 0:
                         desired = task.model_key
                         evict_list = list(decision.plan.evict_models)
                         if active_gpu_model is not None and active_gpu_model != desired and active_gpu_model not in evict_list:
                             evict_list.append(active_gpu_model)
                         for ev_key in evict_list:
-                            unload_sec += _unload_model(ev_key, task.id)
-                            did_unload = True
+                            duration = _unload_model(ev_key)
+                            if duration is not None:
+                                unload_sec += duration
+                                did_unload = True
 
                         # Refresh probe after eviction before loading new model!
                         if evict_list:
                             post_evict_snap = self.resources.snapshot()
-                            recheck = self.resources.plan_admission(task.resources, desired, post_evict_snap)
+                            recheck = self.resources.plan_admission(spec, desired, post_evict_snap)
                             if not recheck.admitted:
-                                raise RuntimeError(f"Model boşaltma sonrası bellek geri kazanılamadı: {recheck.reason}")
+                                raise ResourceUnavailableError(
+                                    f"Model boşaltma sonrası bellek geri kazanılamadı: {recheck.reason}",
+                                    code="EVICTION_INCOMPLETE",
+                                )
 
                         if active_gpu_model != desired:
-                            self.resources.set_residency(desired, ModelResidency.LOADING)
-                            load_sec = float(adapter.load(task.model))
+                            # Register ownership BEFORE calling load() so partial-alloc failures get cleaned up (V3-GF-04)!
                             self.resources.set_residency(
                                 desired,
-                                ModelResidency.RESIDENT,
-                                owned_vram_mb=task.resources.effective_model_vram_mb,
+                                ModelResidency.LOADING,
+                                owned_vram_mb=spec.effective_model_vram_mb,
                             )
+                            load_sec = float(adapter.load(task.model))
                             active_gpu_model = desired
-                            model_loads += 1
-                            did_load = True
-                            if had_gpu_model_loaded:
-                                model_switches += 1
-                                did_switch = True
-                            had_gpu_model_loaded = True
+                            if lifecycle_mode == "eager":
+                                self.resources.set_residency(
+                                    desired, ModelResidency.RESIDENT, owned_vram_mb=spec.effective_model_vram_mb
+                                )
+                                model_loads += 1
+                                did_load = True
+                                if had_gpu_model_loaded:
+                                    model_switches += 1
+                                    did_switch = True
+                                had_gpu_model_loaded = True
+                            else:
+                                model_loads_complete = False
 
                         post_load_snap = self.resources.snapshot()
                         if post_load_snap.probe_ok and post_load_snap.gpu_available and post_load_snap.source not in ("mock", "stateful_fake"):
-                            observed_vram = max(0, post_load_snap.total_vram_mb - post_load_snap.free_vram_mb)
+                            observed_used_vram = max(0, post_load_snap.total_vram_mb - post_load_snap.free_vram_mb)
+                            observed_peak_vram = observed_used_vram
 
                     if not self.resources.try_reserve(task.id, workspace_lease_spec):
-                        raise RuntimeError("Çalışma alanı (workspace) kaynak rezervasyonu alınamadı.")
+                        raise ResourceUnavailableError("Çalışma alanı (workspace) kaynak rezervasyonu alınamadı.", code="WORKSPACE_RESERVE_FAILED")
                     leased = True
 
                     if is_cancelled():
@@ -607,86 +738,173 @@ class ExecutionRunner:
                     t_exec = time.monotonic()
                     raw_res = _invoke_execute(adapter, task, ctx)
                     exec_sec = time.monotonic() - t_exec
+
+                    # Sample hardware VRAM again after execute to improve peak estimate (V3-GF-05)
+                    if spec.effective_load_peak_vram_mb > 0:
+                        post_exec_snap = self.resources.snapshot()
+                        if post_exec_snap.probe_ok and post_exec_snap.gpu_available and post_exec_snap.source not in ("mock", "stateful_fake"):
+                            post_exec_used = max(0, post_exec_snap.total_vram_mb - post_exec_snap.free_vram_mb)
+                            observed_peak_vram = max(observed_peak_vram or 0, post_exec_used)
+                        # Ephemeral subprocess engines release VRAM on process exit — never leave them marked RESIDENT!
+                        if lifecycle_mode == "ephemeral":
+                            self.resources.set_residency(task.model_key, ModelResidency.UNLOADED)
+                            if active_gpu_model == task.model_key:
+                                active_gpu_model = None
+                        elif lifecycle_mode == "lazy":
+                            inspect_residency = getattr(adapter, "resident_vram_mb", None)
+                            resident_mb = inspect_residency(task.model) if inspect_residency else None
+                            if resident_mb is None:
+                                self.resources.set_residency(task.model_key, ModelResidency.UNKNOWN)
+                            elif resident_mb > 0:
+                                self.resources.set_residency(task.model_key, ModelResidency.RESIDENT, owned_vram_mb=resident_mb)
+                            else:
+                                self.resources.set_residency(task.model_key, ModelResidency.UNLOADED)
+                                active_gpu_model = None
+
+                    # Re-check cooperative cancellation AFTER execute and BEFORE checkpoint commit (V3-GF-03)
+                    if is_cancelled():
+                        cancelled.add(task.id)
+                        _mark_blocked_from(task.id, "CANCELLED")
+                        continue
+
                     task_result = _normalize_result(task, raw_res)
 
                     # Commit-before-complete (AUD-GF-011): checkpoint MUST succeed before marking completed!
                     if self.checkpoints is not None:
-                        self.checkpoints.record_completed(
-                            task.id,
-                            manifest_sha,
-                            task_result,
-                            dependencies=list(task.depends_on),
-                            duration_sec=exec_sec,
-                            engine=task.engine,
-                            model=task.model,
-                        )
+                        checkpoint_started = time.monotonic()
+                        try:
+                            self.checkpoints.record_completed(
+                                task.id,
+                                manifest_sha,
+                                task_result,
+                                attempt=task_retries.get(task.id, 0) + 1,
+                                dependencies=list(task.depends_on),
+                                duration_sec=exec_sec,
+                                engine=task.engine,
+                                model=task.model,
+                            )
+                        except Exception as cp_exc:
+                            raise TaskFailure(
+                                str(cp_exc),
+                                kind=TaskFailureKind.CHECKPOINT_ERROR,
+                                code="CHECKPOINT_COMMIT_ERROR",
+                                retryable=False,
+                            ) from cp_exc
+                        finally:
+                            checkpoint_sec = time.monotonic() - checkpoint_started
 
                     completed.add(task.id)
                     results[task.id] = task_result
                     exec_order.append(task.id)
-                    self.telemetry.record(
+                    _safe_telemetry(
                         job_id=self.job_id,
                         task_id=task.id,
                         engine=task.engine,
                         model=task.model,
                         policy=self.policy.name,
                         status="completed",
+                        attempt=task_retries.get(task.id, 0) + 1,
                         decision_reason=decision.reason,
                         queue_wait_sec=round(waits.get(task.id, 0.0), 4),
                         load_sec=round(load_sec, 4),
                         exec_sec=round(exec_sec, 4),
                         unload_sec=round(unload_sec, 4),
+                        checkpoint_sec=checkpoint_sec,
                         model_load=did_load,
                         model_switch=did_switch,
                         model_unload=did_unload,
-                        estimated_vram_mb=task.resources.effective_load_peak_vram_mb,
-                        observed_peak_vram_mb=observed_vram,
+                        estimated_vram_mb=spec.effective_load_peak_vram_mb,
+                        observed_used_vram_mb=observed_used_vram,
+                        observed_peak_vram_mb=observed_peak_vram,
                         probe_source=snap.source,
                     )
                 except Exception as exc:
-                    if task.resources.effective_load_peak_vram_mb > 0 and self.resources.residency(task.model_key) == ModelResidency.LOADING:
+                    if spec.effective_load_peak_vram_mb > 0 and self.resources.residency(task.model_key) == ModelResidency.LOADING:
                         self.resources.set_residency(task.model_key, ModelResidency.FAILED)
-                    failed[task.id] = str(exc)
-                    self.telemetry.record(
+                    kind, code, retryable = _classify_exception(exc)
+
+                    if kind == TaskFailureKind.CANCELLED or is_cancelled():
+                        cancelled.add(task.id)
+                        _safe_telemetry(
+                            job_id=self.job_id,
+                            task_id=task.id,
+                            engine=task.engine,
+                            model=task.model,
+                            policy=self.policy.name,
+                            status="cancelled",
+                            decision_reason=decision.reason,
+                            error_code="CANCELLED",
+                        )
+                        _mark_blocked_from(task.id, "CANCELLED")
+                        continue
+
+                    if retryable and task_retries.get(task.id, 0) < task.max_retries:
+                        task_retries[task.id] = task_retries.get(task.id, 0) + 1
+                        _safe_telemetry(
+                            job_id=self.job_id,
+                            task_id=task.id,
+                            engine=task.engine,
+                            model=task.model,
+                            policy=self.policy.name,
+                            status="retry_wait",
+                            attempt=task_retries[task.id],
+                            decision_reason=decision.reason,
+                            error_code=code,
+                            load_sec=load_sec,
+                            exec_sec=exec_sec,
+                            unload_sec=unload_sec,
+                        )
+                        continue
+
+                    _record_failure(task.id, str(exc), kind=kind, code=code, retryable=retryable)
+                    _safe_telemetry(
                         job_id=self.job_id,
                         task_id=task.id,
                         engine=task.engine,
                         model=task.model,
                         policy=self.policy.name,
                         status="failed",
+                        attempt=task_retries.get(task.id, 0) + 1,
                         decision_reason=decision.reason,
                         load_sec=round(load_sec, 4),
                         unload_sec=round(unload_sec, 4),
+                        exec_sec=round(exec_sec, 4),
+                        checkpoint_sec=checkpoint_sec,
                         model_load=did_load,
                         model_switch=did_switch,
                         model_unload=did_unload,
-                        estimated_vram_mb=task.resources.effective_load_peak_vram_mb,
-                        observed_peak_vram_mb=observed_vram,
+                        estimated_vram_mb=spec.effective_load_peak_vram_mb,
+                        observed_used_vram_mb=observed_used_vram,
+                        observed_peak_vram_mb=observed_peak_vram,
                         probe_source=snap.source,
-                        error_code=type(exc).__name__,
+                        error_code=code,
                     )
-                    _mark_blocked_from(task.id, type(exc).__name__)
+                    _mark_blocked_from(task.id, code)
                 finally:
                     if leased:
                         self.resources.release(task.id)
         finally:
-            # Always clean up owned resident GPU models without masking primary errors (AUD-GF-007)
-            for mk in list(self.resources.owned_resident_vram().keys()):
+            # Always clean up ALL owned GPU models (including partial-load / FAILED models) without masking primary errors (V3-GF-04)
+            for mk in list(self.resources.owned_models().keys()):
                 try:
-                    u_sec = _unload_model(mk, "__cleanup__")
-                    self.telemetry.record(
+                    u_sec = _unload_model(mk)
+                    _safe_telemetry(
                         job_id=self.job_id,
                         task_id="__cleanup__",
                         engine=mk[0],
                         model=mk[1],
                         policy=self.policy.name,
-                        status="completed",
+                        status="completed" if u_sec is not None else "unmanaged",
+                        event_kind="cleanup",
                         decision_reason="final_cleanup_unload",
-                        unload_sec=round(u_sec, 4),
-                        model_unload=True,
+                        unload_sec=round(u_sec or 0, 4),
+                        model_unload=u_sec is not None,
                     )
-                except Exception:
-                    pass
+                except Exception as clean_exc:
+                    cleanup_errors.append(f"{mk[0]}:{mk[1]} -> {clean_exc}")
+                    _safe_telemetry(job_id=self.job_id, task_id="__cleanup__", engine=mk[0], model=mk[1],
+                                    policy=self.policy.name, status="failed", event_kind="cleanup",
+                                    error_code="CLEANUP_FAILED")
 
         if len(completed) == len(all_tasks):
             status = "completed"
@@ -695,6 +913,9 @@ class ExecutionRunner:
         else:
             status = "failed"
 
+        wall_sec = round(time.monotonic() - t_start, 4)
+        _safe_telemetry(job_id=self.job_id, task_id="__run__", engine="", model="", policy=self.policy.name,
+                        status=status, event_kind="run")
         return ExecutionReport(
             policy=self.policy.name,
             status=status,
@@ -703,12 +924,18 @@ class ExecutionRunner:
             results=results,
             completed_tasks=sorted(completed),
             failed_tasks=failed,
+            failure_details=failure_details,
             cancelled_tasks=sorted(cancelled),
             blocked_tasks=blocked,
+            cleanup_errors=cleanup_errors,
+            degraded_telemetry=bool(telemetry_errors),
+            telemetry_errors=telemetry_errors,
             model_loads=model_loads,
             model_switches=model_switches,
             model_unloads=model_unloads,
             cache_hits=cache_hits,
-            wall_sec=round(time.monotonic() - t_start, 4),
+            wall_sec=wall_sec,
             scheduler_overhead_sec=round(sched_overhead, 6),
+            run_id=run_id,
+            model_loads_complete=model_loads_complete,
         )

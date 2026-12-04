@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import platform
 import shutil
+from pathlib import Path
 
+from .diagnostics import summarize_trace
 from .graph import TaskGraph, TaskSpec
 from .resources import AutoSystemProbe, MockResourceProbe, ResourceManager, ResourceSpec
 from .scheduler import ExecutionRunner, MockEngineAdapter, ResourceAwarePolicy, SequentialPolicy
@@ -42,9 +45,18 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("doctor", help="Inspect real host OS RAM / GPU telemetry probe")
     sub.add_parser("demo", help="Run deterministic zero-GPU simulated policy comparison")
+    diagnostics = sub.add_parser("diagnostics", help="Summarize local JSONL task traces")
+    diagnostics.add_argument("trace", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "doctor":
         return cmd_doctor()
+    if args.command == "diagnostics":
+        try:
+            results = [result for trace in args.trace for result in summarize_trace(trace)]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            diagnostics.error(str(error))
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return 0
     return cmd_demo()
 
 

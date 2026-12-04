@@ -410,6 +410,8 @@ class ResourceManager:
         self.disk_admission_supported = disk_admission_supported
         self._leases: dict[str, ResourceSpec] = {}
         self._residency: dict[tuple[str, str], ModelResidency] = {}
+        # Owned models include LOADING / RESIDENT / UNLOADING / FAILED models until verified UNLOADED (V3-GF-04)
+        self._owned_models: dict[tuple[str, str], int] = {}
         self._owned_resident_vram: dict[tuple[str, str], int] = {}
 
     def snapshot(self) -> ResourceSnapshot:
@@ -451,6 +453,7 @@ class ResourceManager:
             )
 
         needs_vram = spec.effective_load_peak_vram_mb > 0
+        resident = model_key in self._owned_resident_vram and self.residency(model_key) == ModelResidency.RESIDENT
         if needs_vram:
             if spec.device == "cpu" or not snap.gpu_available:
                 return AdmissionPlan(
@@ -458,10 +461,11 @@ class ResourceManager:
                     reason=f"GPU gerektiren görev ({spec.effective_load_peak_vram_mb} MB VRAM) GPU olmayan ortamda çalıştırılamaz.",
                 )
             usable_total_vram = max(0, snap.total_vram_mb - self.vram_safety_margin_mb)
-            if spec.effective_load_peak_vram_mb > usable_total_vram:
+            required = spec.effective_workspace_vram_mb if resident else spec.effective_load_peak_vram_mb
+            if required > usable_total_vram:
                 return AdmissionPlan(
                     AdmissionOutcome.PERMANENT_IMPOSSIBLE,
-                    reason=f"Görev GPU kapasitesini aşıyor ({spec.effective_load_peak_vram_mb} > {usable_total_vram} MB).",
+                    reason=f"Görev GPU kapasitesini aşıyor ({required} > {usable_total_vram} MB).",
                 )
 
         if spec.ram_mb > 0:
@@ -482,7 +486,7 @@ class ResourceManager:
 
         avail_after_margin = snap.available_vram_mb - self.vram_safety_margin_mb
         # Case 1: Model is already resident and owned by this manager -> only workspace VRAM is needed (no double counting!)
-        if model_key in self._owned_resident_vram and self.residency(model_key) == ModelResidency.RESIDENT:
+        if resident:
             if avail_after_margin >= spec.effective_workspace_vram_mb:
                 return AdmissionPlan(AdmissionOutcome.ADMIT_RESIDENT, reason="resident_model_reuse")
             return AdmissionPlan(
@@ -543,10 +547,21 @@ class ResourceManager:
 
     def set_residency(self, model_key: tuple[str, str], state: ModelResidency, *, owned_vram_mb: int | None = None) -> None:
         self._residency[model_key] = state
-        if state == ModelResidency.RESIDENT and owned_vram_mb is not None:
-            self._owned_resident_vram[model_key] = max(0, int(owned_vram_mb))
-        elif state in (ModelResidency.UNLOADED, ModelResidency.FAILED):
+        if state == ModelResidency.LOADING:
+            est = max(0, int(owned_vram_mb)) if owned_vram_mb is not None else self._owned_models.get(model_key, 0)
+            self._owned_models[model_key] = est
+        elif state == ModelResidency.RESIDENT:
+            est = max(0, int(owned_vram_mb)) if owned_vram_mb is not None else self._owned_models.get(model_key, 0)
+            self._owned_models[model_key] = est
+            self._owned_resident_vram[model_key] = est
+        elif state in (ModelResidency.UNKNOWN, ModelResidency.UNLOADING, ModelResidency.FAILED):
+            # Keep the ownership handle until the model is confirmed unloaded.
             self._owned_resident_vram.pop(model_key, None)
+            if owned_vram_mb is not None:
+                self._owned_models[model_key] = max(0, int(owned_vram_mb))
+        elif state == ModelResidency.UNLOADED:
+            self._owned_resident_vram.pop(model_key, None)
+            self._owned_models.pop(model_key, None)
 
     def residency(self, model_key: tuple[str, str]) -> ModelResidency:
         return self._residency.get(model_key, ModelResidency.UNLOADED)
@@ -556,3 +571,11 @@ class ResourceManager:
 
     def owned_resident_vram(self) -> dict[tuple[str, str], int]:
         return dict(self._owned_resident_vram)
+
+    def owned_models(self) -> dict[tuple[str, str], int]:
+        """All models currently owned by GPUFlow (including partial-load or failed-unload models requiring cleanup)."""
+        return dict(self._owned_models)
+
+    def release_ownership(self, model_key: tuple[str, str]) -> None:
+        self.set_residency(model_key, ModelResidency.UNKNOWN)
+        self._owned_models.pop(model_key, None)

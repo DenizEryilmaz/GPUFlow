@@ -28,10 +28,20 @@ from .scheduler import (
     SequentialPolicy,
     StageBatchingPolicy,
 )
-from .states import ALLOWED_TRANSITIONS, ErrorCategory, InvalidTransitionError, JobState, assert_transition
+from .states import (
+    ALLOWED_TRANSITIONS,
+    ErrorCategory,
+    InvalidTransitionError,
+    JobState,
+    ResourceUnavailableError,
+    TaskCancelledError,
+    TaskFailure,
+    TaskFailureKind,
+    assert_transition,
+)
 from .telemetry import EventSink, TaskTelemetryEvent, TelemetryRecorder
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -59,12 +69,16 @@ __all__ = [
     "ResourceManager",
     "ResourceSnapshot",
     "ResourceSpec",
+    "ResourceUnavailableError",
     "SchedulerDecision",
     "SchedulerPolicy",
     "SequentialPolicy",
     "StageBatchingPolicy",
     "StageCheckpointStore",
     "StatefulFakeProbe",
+    "TaskCancelledError",
+    "TaskFailure",
+    "TaskFailureKind",
     "TaskGraph",
     "TaskResult",
     "TaskSpec",
