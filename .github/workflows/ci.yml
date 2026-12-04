@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
@@ -54,6 +55,29 @@ jobs:
               py = os.path.join(venv_dir, bin_dir, "python.exe" if os.name == "nt" else "python")
               cli = os.path.join(venv_dir, bin_dir, "gpuflow.exe" if os.name == "nt" else "gpuflow")
               subprocess.check_call([py, "-m", "pip", "install", "--no-deps", wheel_path], cwd=tmp)
-              subprocess.check_call([py, "-c", "import gpuflow; assert gpuflow.__version__ == '0.2.0'; print(gpuflow.__file__)"], cwd=tmp)
+              subprocess.check_call([py, "-c", "import gpuflow; from importlib.metadata import version; assert gpuflow.__version__ == version('gpuflow'); print(gpuflow.__file__)"], cwd=tmp)
               subprocess.check_call([cli, "doctor"], cwd=tmp)
               subprocess.check_call([cli, "demo"], cwd=tmp)
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and verify tagged version
+        run: |
+          python -m pip install build
+          python -m build
+          python -m venv .release-venv
+          .release-venv/bin/python -m pip install --no-deps dist/*.whl
+          .release-venv/bin/python -c 'import os, gpuflow; assert f"v{gpuflow.__version__}" == os.environ["GITHUB_REF_NAME"]'
+      - name: Publish wheel and source distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

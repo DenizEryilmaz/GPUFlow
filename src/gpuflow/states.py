@@ -1,4 +1,4 @@
-"""Explicit job/task state machine and structured error taxonomy (SF-102)."""
+"""Explicit job/task state machine and structured error taxonomy (SF-102, V3-GF-03)."""
 from __future__ import annotations
 
 from enum import Enum
@@ -45,6 +45,58 @@ class ErrorCategory(str, Enum):
     VALIDATION = "VALIDATION"
     CANCELLED = "CANCELLED"
     UNKNOWN = "UNKNOWN"
+
+
+class TaskFailureKind(str, Enum):
+    """Typed failure classification preserved across ExecutionRunner boundaries (V3-GF-03)."""
+
+    PERMANENT = "permanent"
+    RETRYABLE_RESOURCE = "retryable_resource"
+    CANCELLED = "cancelled"
+    ADAPTER_ERROR = "adapter_error"
+    TIMEOUT = "timeout"
+    CHECKPOINT_ERROR = "checkpoint_error"
+
+
+class TaskFailure(RuntimeError):
+    """Typed exception allowing engine adapters to surface structured failure semantics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: TaskFailureKind = TaskFailureKind.ADAPTER_ERROR,
+        code: str = "ADAPTER_ERROR",
+        retryable: bool = False,
+    ):
+        super().__init__(message)
+        self.kind = kind
+        self.code = code
+        self.retryable = retryable
+
+
+class ResourceUnavailableError(TaskFailure):
+    """Raised when a task cannot proceed due to temporary hardware/service resource pressure."""
+
+    def __init__(self, message: str, *, code: str = "RESOURCE_WAIT"):
+        super().__init__(
+            message,
+            kind=TaskFailureKind.RETRYABLE_RESOURCE,
+            code=code,
+            retryable=True,
+        )
+
+
+class TaskCancelledError(TaskFailure):
+    """Raised when cooperative cancellation stops an in-flight task."""
+
+    def __init__(self, message: str = "Görev iptal edildi."):
+        super().__init__(
+            message,
+            kind=TaskFailureKind.CANCELLED,
+            code="CANCELLED",
+            retryable=False,
+        )
 
 
 class InvalidTransitionError(ValueError):

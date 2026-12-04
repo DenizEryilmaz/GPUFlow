@@ -33,36 +33,67 @@ class ArtifactRef:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TaskResult:
-    """Typed, serializable result passed cleanly from upstream tasks to downstream consumers."""
+    """Serializable result whose public metadata and artifacts are detached snapshots."""
 
     task_id: str
-    metadata: dict[str, Any] = field(default_factory=dict)
-    artifacts: dict[str, ArtifactRef] = field(default_factory=dict)
-    producer_model: str = ""
-    result_digest: str = ""
+    producer_model: str
+    result_digest: str
+    _metadata_json: str = field(repr=False)
+    _artifacts: dict[str, ArtifactRef] = field(repr=False)
 
-    def __post_init__(self) -> None:
-        meta_copy = json.loads(json.dumps(self.metadata, ensure_ascii=False))
-        arts_copy = dict(self.artifacts)
-        object.__setattr__(self, "metadata", meta_copy)
-        object.__setattr__(self, "artifacts", arts_copy)
-        if not self.result_digest:
-            canonical = {
-                "task_id": self.task_id,
-                "metadata": meta_copy,
-                "artifacts": {k: v.to_dict() for k, v in sorted(arts_copy.items())},
-                "producer_model": self.producer_model,
-            }
-            digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-            object.__setattr__(self, "result_digest", digest)
+    def __init__(
+        self,
+        task_id: str,
+        metadata: dict[str, Any] | None = None,
+        artifacts: dict[str, ArtifactRef] | None = None,
+        producer_model: str = "",
+        result_digest: str = "",
+    ) -> None:
+        if not task_id or not str(task_id).strip():
+            raise ValueError("TaskResult task_id boş olamaz.")
+        meta_json = json.dumps(metadata if metadata is not None else {}, sort_keys=True, ensure_ascii=False)
+        arts_copy = dict(artifacts or {})
+        canonical = {
+            "task_id": task_id,
+            "metadata": json.loads(meta_json),
+            "artifacts": {k: v.to_dict() for k, v in sorted(arts_copy.items())},
+            "producer_model": producer_model,
+        }
+        computed_digest = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if result_digest and result_digest != computed_digest:
+            raise ValueError(
+                f"TaskResult '{task_id}' result_digest bütünlük doğrulaması başarısız "
+                f"(beklenen={computed_digest[:12]}, gelen={result_digest[:12]})."
+            )
+        object.__setattr__(self, "task_id", task_id)
+        object.__setattr__(self, "producer_model", producer_model)
+        object.__setattr__(self, "result_digest", computed_digest)
+        object.__setattr__(self, "_metadata_json", meta_json)
+        object.__setattr__(self, "_artifacts", arts_copy)
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return self.metadata_copy()
+
+    @property
+    def artifacts(self) -> dict[str, ArtifactRef]:
+        return self.artifacts_copy()
+
+    def metadata_copy(self) -> dict[str, Any]:
+        return json.loads(self._metadata_json)
+
+    def artifacts_copy(self) -> dict[str, ArtifactRef]:
+        return dict(self._artifacts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
-            "metadata": self.metadata,
-            "artifacts": {k: v.to_dict() for k, v in self.artifacts.items()},
+            "metadata": self.metadata_copy(),
+            "artifacts": {k: v.to_dict() for k, v in self._artifacts.items()},
             "producer_model": self.producer_model,
             "result_digest": self.result_digest,
         }

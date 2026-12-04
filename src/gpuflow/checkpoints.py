@@ -87,9 +87,10 @@ class StageCheckpoint:
 class StageCheckpointStore:
     """Atomic JSON-backed stage checkpoint store returning verified TaskResult objects on cache hit."""
 
-    def __init__(self, path: Path, *, namespace: str = "default"):
+    def __init__(self, path: Path, *, namespace: str = "default", artifact_root: Path | None = None):
         self.path = Path(path)
         self.namespace = namespace
+        self.artifact_root = Path(artifact_root).resolve() if artifact_root is not None else None
         self._records: dict[str, StageCheckpoint] = {}
         self._load()
 
@@ -102,7 +103,7 @@ class StageCheckpointStore:
                 return
             for tid, item in (raw.get("stages") or {}).items():
                 self._records[tid] = StageCheckpoint(**item)
-        except (OSError, ValueError, TypeError):
+        except (AttributeError, OSError, ValueError, TypeError):
             # Quarantine corrupt checkpoint file instead of silently hiding corruption (AUD-GF-018)
             quarantine = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.corrupt")
             try:
@@ -111,20 +112,29 @@ class StageCheckpointStore:
                 pass
             self._records = {}
 
-    def _flush(self) -> None:
+    def _flush_records(self, records: dict[str, StageCheckpoint]) -> None:
         write_json_atomic(
             str(self.path),
             {
                 "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "namespace": self.namespace,
-                "stages": {tid: asdict(rec) for tid, rec in self._records.items()},
+                "stages": {tid: asdict(rec) for tid, rec in records.items()},
             },
             ensure_ascii=False,
             indent=2,
         )
 
+    def _flush(self) -> None:
+        self._flush_records(self._records)
+
     def get(self, task_id: str) -> StageCheckpoint | None:
         return self._records.get(task_id)
+
+    def _artifact_path(self, path: str) -> Path:
+        artifact = Path(path).resolve()
+        if self.artifact_root is not None and not artifact.is_relative_to(self.artifact_root):
+            raise ValueError("Checkpoint artifact is outside the configured artifact root.")
+        return artifact
 
     def record_completed(
         self,
@@ -138,9 +148,11 @@ class StageCheckpointStore:
         engine: str = "",
         model: str = "",
     ) -> StageCheckpoint:
+        if result.task_id != task_id:
+            raise ValueError(f"TaskResult task_id uyumsuzluğu: beklenen '{task_id}', gelen '{result.task_id}'.")
         # Verify every declared artifact exists and matches its SHA-256 before committing!
         for name, ref in result.artifacts.items():
-            p = Path(ref.path)
+            p = self._artifact_path(ref.path)
             if not p.is_file():
                 raise RuntimeError(f"Checkpoint artifact '{name}' bulunamadı: {p}")
             actual = file_sha256(p)
@@ -159,27 +171,29 @@ class StageCheckpointStore:
             model=model,
             updated_at=datetime.now(timezone.utc).isoformat(),
         )
-        self._records[task_id] = rec
-        self._flush()
+        # Copy-on-write commit: flush to disk BEFORE mutating in-memory records (V3-GF-02)
+        next_records = {**self._records, task_id: rec}
+        self._flush_records(next_records)
+        self._records = next_records
         return rec
 
     def load_valid_result(self, task_id: str, expected_manifest_sha: str) -> TaskResult | None:
-        """Return verified TaskResult on valid cache hit, or None on miss/corruption."""
+        """Return verified TaskResult on valid cache hit, or None on miss/corruption/tampering (V3-GF-01)."""
         rec = self._records.get(task_id)
-        if rec is None or rec.status != "completed" or rec.manifest_sha256 != expected_manifest_sha:
+        if rec is None or rec.task_id != task_id or rec.status != "completed" or rec.manifest_sha256 != expected_manifest_sha:
             return None
         try:
             task_result = TaskResult.from_dict(rec.result)
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if task_result.task_id != task_id:
             return None
         for ref in task_result.artifacts.values():
-            p = Path(ref.path)
-            if not p.is_file():
-                return None
             try:
-                if file_sha256(p) != ref.sha256:
+                p = self._artifact_path(ref.path)
+                if not p.is_file() or file_sha256(p) != ref.sha256:
                     return None
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 return None
         return task_result
 
@@ -187,6 +201,7 @@ class StageCheckpointStore:
         return self.load_valid_result(task_id, expected_manifest_sha) is not None
 
     def invalidate_downstream(self, changed_task_id: str) -> list[str]:
+        next_records = dict(self._records)
         invalidated: list[str] = []
         queue = [changed_task_id]
         seen = set()
@@ -195,12 +210,13 @@ class StageCheckpointStore:
             if cur in seen:
                 continue
             seen.add(cur)
-            if cur in self._records:
-                del self._records[cur]
+            if cur in next_records:
+                del next_records[cur]
                 invalidated.append(cur)
-            for tid, rec in list(self._records.items()):
+            for tid, rec in list(next_records.items()):
                 if cur in rec.dependencies and tid not in seen:
                     queue.append(tid)
         if invalidated:
-            self._flush()
+            self._flush_records(next_records)
+            self._records = next_records
         return invalidated

@@ -28,9 +28,17 @@ class TaskTelemetryEvent:
     model_unload: bool = False
     cache_hit: bool = False
     estimated_vram_mb: int = 0
+    observed_used_vram_mb: int | None = None
     observed_peak_vram_mb: int | None = None
     probe_source: str = ""
     error_code: str = ""
+    run_id: str = ""
+    event_kind: str = "task"
+    elapsed_sec: float | None = None
+    parent_ids: tuple[str, ...] = ()
+    device: str = ""
+    model_revision: str = ""
+    checkpoint_sec: float = 0.0
 
 
 class EventSink(Protocol):
@@ -51,25 +59,32 @@ class TelemetryRecorder:
             **kwargs,
         )
         self.events.append(evt)
+        errors = []
         if self.jsonl_path is not None:
-            self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.jsonl_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(asdict(evt), ensure_ascii=False) + "\n")
+            try:
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.jsonl_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(evt), ensure_ascii=False) + "\n")
+            except OSError as error:
+                errors.append(f"JSONL: {type(error).__name__}")
         for sink in self.extra_sinks:
             try:
                 sink.emit(evt)
-            except Exception:
-                pass
+            except Exception as error:
+                errors.append(f"{type(sink).__name__}: {type(error).__name__}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
         return evt
 
     def summary(self) -> dict[str, Any]:
         observed_vals = [e.observed_peak_vram_mb for e in self.events if e.observed_peak_vram_mb is not None]
+        tasks = [e for e in self.events if e.event_kind == "task"]
         return {
             "total_events": len(self.events),
-            "completed": sum(1 for e in self.events if e.status == "completed"),
-            "failed": sum(1 for e in self.events if e.status == "failed"),
-            "cancelled": sum(1 for e in self.events if e.status == "cancelled"),
-            "blocked": sum(1 for e in self.events if e.status == "blocked"),
+            "completed": sum(1 for e in tasks if e.status == "completed"),
+            "failed": sum(1 for e in tasks if e.status == "failed"),
+            "cancelled": sum(1 for e in tasks if e.status == "cancelled"),
+            "blocked": sum(1 for e in tasks if e.status == "blocked"),
             "cache_hits": sum(1 for e in self.events if e.cache_hit),
             "model_loads": sum(1 for e in self.events if e.model_load),
             "model_switches": sum(1 for e in self.events if e.model_switch),
