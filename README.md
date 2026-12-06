@@ -8,9 +8,21 @@ Run a dependency graph on one host and one GPU. GPUFlow admits work against RAM 
 [![CI](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](./LICENSE)
 
-[Install](#install) · [Runtime model](#runtime-model) · [Integration and benchmarks](#integration-and-benchmarks) · [Build an adapter](#build-an-adapter)
+[Install](#install) · [Runtime model](#runtime-model) · [Build an adapter](#build-an-adapter) · [Standalone example](#standalone-example)
 
-**Used by [ShortsFlow](https://github.com/DenizEryilmaz/ShortsFlow).** Its worker schedules narration, prompt preparation, keyframes, and clips through GPUFlow, then assembles the episode in scene order. [ShortsFlow adapter and runner wiring](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/studio/orchestrator.py)
+![GPUFlow terminal showing detected GPU memory and system RAM, followed by results from two simulated scheduling policies](./.github/assets/gpuflow-cli.png)
+
+*Captured from the GPUFlow CLI. `doctor` reads this host’s resources. `demo` compares scheduler decisions with simulated engines.*
+
+## Install
+
+GPUFlow requires **Python 3.11 or newer**. Install the wheel from GitHub Releases, inspect your host, and run the scheduler simulation.
+
+```bash
+python -m pip install "https://github.com/DenizEryilmaz/GPUFlow/releases/download/v0.3.0/gpuflow-0.3.0-py3-none-any.whl"
+gpuflow doctor
+gpuflow demo
+```
 
 ## Runtime model
 
@@ -34,35 +46,6 @@ flowchart LR
 | **Stage recovery** | A checkpoint hit is verified before resource admission. Cache keys include task inputs, model and adapter revisions, and parent result digests. Restored artifacts are checked against their SHA-256 hashes. |
 | **Failure handling** | Adapters can report typed failures and support cooperative cancellation. The runner supports bounded waits and retries and distinguishes failed, blocked, cancelled, and completed tasks. |
 | **Diagnostics** | Each run can emit JSONL events with timing, dependencies, cache decisions, and resource samples. Cleanup errors and degraded telemetry remain visible in the execution report. |
-
-## Integration and benchmarks
-
-### ShortsFlow on real hardware
-
-On an **RTX 5060**, ShortsFlow rendered a two-scene, **256 × 256** workload with FLUX.2 keyframes, Piper narration, CPU camera motion, and LTX-Video. The episode completed in **73.8 s** and the sampled device peak was **7,395 MiB**. The GPUFlow trace reported eight completed tasks and identified the second scene’s path as the critical path. This was a single run of that configuration. [Hardware, workload, and reproduction steps](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/benchmarks/reports/rtx-5060-smoke.md)
-
-### Scheduler simulation
-
-A stateful **300-task mock workload** from GPUFlow 0.2.0 isolates model residency and switching behavior. The figures below are median event counts over three repeats in simulated GPU memory.
-
-| Policy | Model loads | Model switches |
-| --- | ---: | ---: |
-| Sequential | 150 | 149 |
-| Stage batching | 3 | 2 |
-| Resource-aware | 3 | 2 |
-
-In a separate simulated edit, changing one scene’s prompt reused **16 of 18** checkpoints. [Simulation methodology and workloads](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/benchmarks/reports/scheduler-comparison.md)
-
-## Install
-
-GPUFlow requires **Python 3.11 or newer**. Install the wheel from GitHub Releases and inspect the current host:
-
-```bash
-python -m pip install "https://github.com/DenizEryilmaz/GPUFlow/releases/download/v0.3.0/gpuflow-0.3.0-py3-none-any.whl"
-gpuflow doctor
-```
-
-Run `gpuflow demo` for a self-contained scheduler simulation that runs without GPU models.
 
 ## Build an adapter
 
@@ -153,8 +136,6 @@ The first run prints `completed 3 0`. The second prints `completed 3 2` because 
 
 </details>
 
-For a multi-engine simulation, see the [OCR → embedding → summarization example](./examples/doc_vision_pipeline.py). For a real GPU adapter, see [ShortsFlow’s engine adapter](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/studio/orchestrator.py).
-
 ### Read a run trace
 
 ```bash
@@ -162,6 +143,25 @@ gpuflow diagnostics gpuflow-run/tasks.jsonl
 ```
 
 Diagnostics reports makespan, the dependency critical path, retries, cache reuse, and time spent in execution, checkpointing, and resource waits. With NVIDIA hardware, the automatic probe samples device-wide VRAM at runtime boundaries. Short allocation spikes can fall between samples.
+
+## Standalone example
+
+The document pipeline models OCR, embedding, and summarization for eight documents. Run it from a GPUFlow checkout after installing the wheel. [Example source](./examples/doc_vision_pipeline.py)
+
+```bash
+python examples/doc_vision_pipeline.py
+```
+
+Both policies complete 24 tasks with simulated engine adapters. The resource-aware policy groups compatible work to make better use of resident models in this workload.
+
+| Policy | Model loads | Model switches |
+| --- | ---: | ---: |
+| Sequential | 24 | 23 |
+| Resource-aware | 3 | 2 |
+
+## Integrations
+
+- **ShortsFlow** uses GPUFlow inside its episode-rendering worker. The integration records per-stage timings and sampled VRAM on real hardware. [Adapter implementation](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/studio/orchestrator.py) · [RTX 5060 measurements](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/benchmarks/reports/rtx-5060-smoke.md)
 
 ## Development
 
