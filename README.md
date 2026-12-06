@@ -8,11 +8,31 @@ Run a dependency graph on one host and one GPU. GPUFlow admits work against RAM 
 [![CI](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](./LICENSE)
 
-[Install](#install) · [Runtime model](#runtime-model) · [Build an adapter](#build-an-adapter) · [Standalone example](#standalone-example)
+[Install](#install) · [Runtime model](#runtime-model) · [Build an adapter](#build-an-adapter) · [Standalone example](#standalone-example) · [Integrations](#integrations)
 
-![GPUFlow terminal showing detected GPU memory and system RAM, followed by results from two simulated scheduling policies](./.github/assets/gpuflow-cli.png)
+## Runtime model
 
-*Captured from the GPUFlow CLI. `doctor` reads this host’s resources. `demo` compares scheduler decisions with simulated engines.*
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 20, "rankSpacing": 27}}}%%
+flowchart LR
+    dag["Task graph"] --> scheduler["Scheduler"]
+    scheduler --> cache{"Checkpoint<br/>hit?"}
+    cache -->|Reuse| result["Task result"]
+    cache -->|Run| admission["RAM / VRAM<br/>admission"]
+    probes["Host probes"] --> admission
+    admission --> engine["Engine adapter"]
+    engine -->|Commit checkpoint| result
+    result -.->|Parent output| scheduler
+    scheduler -.-> trace["JSONL trace"] --> diagnostics["Diagnostics"]
+```
+
+| Concern | Runtime behavior |
+| --- | --- |
+| **Scheduling** | The runner validates the DAG and selects from dependency-ready tasks. Execution order and presentation order are tracked separately. |
+| **Resource admission** | The resource manager distinguishes model weights, temporary workspace, and memory used by other processes. It can evict models it owns and admit a resident model using its workspace requirement. |
+| **Stage recovery** | A checkpoint hit is verified before resource admission. Cache keys include task inputs, model and adapter revisions, and parent result digests. Restored artifacts are checked against their SHA-256 hashes. |
+| **Failure handling** | Adapters can report typed failures and support cooperative cancellation. The runner supports bounded waits and retries and distinguishes failed, blocked, cancelled, and completed tasks. |
+| **Diagnostics** | Each run can emit JSONL events with timing, dependencies, cache decisions, and resource samples. Cleanup errors and degraded telemetry remain visible in the execution report. |
 
 ## Install
 
@@ -23,29 +43,6 @@ python -m pip install "https://github.com/DenizEryilmaz/GPUFlow/releases/downloa
 gpuflow doctor
 gpuflow demo
 ```
-
-## Runtime model
-
-```mermaid
-flowchart LR
-    dag["Task graph"] --> runner["Execution runner"]
-    runner --> cache{"Valid checkpoint?"}
-    cache -->|Hit| result["Verified task result"]
-    cache -->|Miss| admission["Resource admission"]
-    admission --> engine["Engine adapter"]
-    engine --> commit["Commit result and artifact hashes"]
-    commit --> result
-    result -.->|Parent outputs| runner
-    runner -.-> trace["JSONL trace"]
-```
-
-| Concern | Runtime behavior |
-| --- | --- |
-| **Scheduling** | The runner validates the DAG and selects from dependency-ready tasks. Execution order and presentation order are tracked separately. |
-| **Resource admission** | The resource manager distinguishes model weights, temporary workspace, and memory used by other processes. It can evict models it owns and admit a resident model using its workspace requirement. |
-| **Stage recovery** | A checkpoint hit is verified before resource admission. Cache keys include task inputs, model and adapter revisions, and parent result digests. Restored artifacts are checked against their SHA-256 hashes. |
-| **Failure handling** | Adapters can report typed failures and support cooperative cancellation. The runner supports bounded waits and retries and distinguishes failed, blocked, cancelled, and completed tasks. |
-| **Diagnostics** | Each run can emit JSONL events with timing, dependencies, cache decisions, and resource samples. Cleanup errors and degraded telemetry remain visible in the execution report. |
 
 ## Build an adapter
 
@@ -161,7 +158,11 @@ Both policies complete 24 tasks with simulated engine adapters. The resource-awa
 
 ## Integrations
 
-- **ShortsFlow** uses GPUFlow inside its episode-rendering worker. The integration records per-stage timings and sampled VRAM on real hardware. [Adapter implementation](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/studio/orchestrator.py) · [RTX 5060 measurements](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/benchmarks/reports/rtx-5060-smoke.md)
+**ShortsFlow** uses GPUFlow inside its episode-rendering worker and exports per-stage execution metrics. Its System screen lists live host resources. [Adapter implementation](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/studio/orchestrator.py) · [RTX 5060 run](https://github.com/DenizEryilmaz/ShortsFlow/blob/c8af262d24d1bd8d8e463ee55ad918d72b61fa84/benchmarks/reports/rtx-5060-smoke.md)
+
+![ShortsFlow System screen showing real RTX 5060 VRAM, system RAM, and disk and cache usage](./.github/assets/shortsflow-resources.png)
+
+*ShortsFlow’s Hardware and Storage panel, captured from a local instance with live host readings.*
 
 ## Development
 
