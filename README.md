@@ -8,7 +8,7 @@ Run a dependency graph on one host and one GPU. GPUFlow admits work against RAM 
 [![CI](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DenizEryilmaz/GPUFlow/actions/workflows/ci.yml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](./LICENSE)
 
-[Install](#install) · [Runtime model](#runtime-model) · [Build an adapter](#build-an-adapter) · [Standalone example](#standalone-example) · [Integrations](#integrations)
+[Install](#install) · [Runtime model](#runtime-model) · [Build an adapter](#build-an-adapter) · [CUDA benchmark](#cuda-benchmark-on-rtx-5060) · [Integrations](#integrations)
 
 ## Runtime model
 
@@ -155,6 +155,25 @@ Both policies complete 24 tasks with simulated engine adapters. The resource-awa
 | --- | ---: | ---: |
 | Sequential | 24 | 23 |
 | Resource-aware | 3 | 2 |
+
+## CUDA benchmark on RTX 5060
+
+The [standalone benchmark](./examples/benchmark_cuda.py) uses real CUDA allocations and CPU-to-GPU weight transfers across three FP16 matrix operations. GPUFlow completes 54 dependent tasks in the 18-item workload. These are medians of three runs per configuration, with the policy order alternated. Both policies produced matching task outputs.
+
+| Items | Admission cap | Sequential switches / time | Resource-aware switches / time |
+| ---: | ---: | ---: | ---: |
+| 6 | 380 MiB | 17 / 0.851 s | 2 / 0.171 s |
+| 6 | 900 MiB | 17 / 0.772 s | 2 / 0.149 s |
+| 18 | 380 MiB | 53 / 2.118 s | 2 / 0.221 s |
+| 18 | 900 MiB | 53 / 2.221 s | 2 / 0.217 s |
+
+The matrices are synthetic and the caps are inputs to the admission policy. The timings quantify scheduling and weight transfer for this graph. [Raw timings and allocation samples](./benchmarks/rtx5060-cuda.json)
+
+Run this from a GPUFlow checkout with CUDA-enabled PyTorch installed. PyTorch is only needed for this example. GPUFlow itself has zero runtime dependencies.
+
+```bash
+python examples/benchmark_cuda.py --items 6 18 --repeats 3 --output benchmarks/local-cuda.json
+```
 
 ## Integrations
 
